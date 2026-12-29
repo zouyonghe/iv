@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"io"
 	"math"
 	"regexp"
@@ -23,13 +24,23 @@ import (
 // drops each frame that it cannot draw in time.
 const maxFPS = 30
 
+// framePoolSize is how many recycled frame buffers [read] holds. It is larger
+// than the playback lookahead in package decoder (8 frames) plus in-flight and
+// displayed frames, so every released frame returns to the pool without
+// blocking.
+const framePoolSize = 12
+
+// videoStream selects the first video stream and skips attached pictures.
+// ffprobe and ffmpeg must use the same stream.
+const videoStream = "V:0"
+
 // animate plays the video at its own speed, for its whole length (D43).
 //
 // ffmpeg decodes the video once, from the start, at the frame rate of the
 // video up to [maxFPS], or at --fps, and scales each frame to the size that
-// it is shown at. It writes the frames as raw RGBA pixels, which need no
-// encode in ffmpeg and no decode in iv. The frames are made while the frames
-// before them are on screen, so the first frame shows after one decode.
+// it is shown at. It writes raw RGB pixels and keeps alpha if the video can
+// carry it. The first frame shows after one decode, and later frames decode
+// while the earlier frames are on screen.
 func animate(ctx context.Context, r io.Reader) (any, error) {
 	src, cleanup, err := cmd.Source(ctx, r, ivctx.FileExt(ivctx.PathName(ctx)))
 	if err != nil {
@@ -59,7 +70,7 @@ func animate(ctx context.Context, r io.Reader) (any, error) {
 	ivctx.Logf(ctx, "playing %d frames of %dx%d at %v a frame, for %v", n, w, h, delay, v.Duration)
 	return &decoder.Anim{
 		Frames: decoder.Produce(func(ctx context.Context, s *decoder.Sink) error {
-			return read(ctx, s, src, w, h, n, delay)
+			return read(ctx, s, src, w, h, n, delay, v.Opaque)
 		}),
 		Count:    n,
 		Duration: v.Duration,
@@ -93,25 +104,43 @@ func frameCount(dur, delay time.Duration) int {
 // read decodes the video with ffmpeg, and sends each frame to the playback.
 //
 // The pipe paces the decode. ffmpeg fills it while the frames before are on
-// screen, and waits on it when it is far enough ahead. A frame is w x h raw
-// RGBA pixels, with nothing between the frames.
-func read(ctx context.Context, s *decoder.Sink, src string, w, h, n int, delay time.Duration) error {
+// screen, and waits on it when it is far enough ahead.
+func read(ctx context.Context, s *decoder.Sink, src string, w, h, n int, delay time.Duration, opaque bool) error {
 	filter := fmt.Sprintf("fps=%f,scale=%d:%d", float64(time.Second)/float64(delay), w, h)
+	format, send := "rgba", s.Send
+	var free chan []byte
+	if opaque {
+		format, send = "rgb24", s.SendOwned
+		free = make(chan []byte, framePoolSize)
+	}
 	return ffmpeg.Stream(
 		ctx,
 		func(r io.Reader) error {
 			br := bufio.NewReaderSize(r, 1<<20)
 			for range n {
-				img, err := readFrame(br, w, h)
+				var img image.Image
+				var err error
+				if opaque {
+					var pix []byte
+					select {
+					case pix = <-free:
+					default:
+					}
+					img, err = readFrame(br, pix, w, h, free)
+				} else {
+					frame := image.NewNRGBA(image.Rect(0, 0, w, h))
+					_, err = io.ReadFull(br, frame.Pix)
+					img = frame
+				}
 				switch {
-				case errors.Is(err, io.EOF):
+				case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 					// the length that ffprobe reports can be longer than
 					// the frames that the video has
 					return nil
 				case err != nil:
 					return err
 				}
-				if !s.Send(ctx, img, delay) {
+				if !send(ctx, img, delay) {
 					return nil
 				}
 			}
@@ -120,26 +149,97 @@ func read(ctx context.Context, s *decoder.Sink, src string, w, h, n int, delay t
 		"-hide_banner",
 		"-loglevel", "error",
 		"-i", src,
+		"-map", "0:"+videoStream,
 		"-an", "-sn",
 		"-vf", filter,
 		"-frames:v", strconv.Itoa(n),
-		"-pix_fmt", "rgba",
+		"-pix_fmt", format,
 		"-f", "rawvideo",
 		"-",
 	)
 }
 
-// readFrame reads one frame of w x h raw RGBA pixels from r. It returns
-// [io.EOF] when r ends before the frame.
-func readFrame(r io.Reader, w, h int) (*image.NRGBA, error) {
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	switch _, err := io.ReadFull(r, img.Pix); {
+// readFrame reads one frame of w x h raw 24-bit RGB pixels from r into pix.
+// If pix is smaller than w*h*3 bytes, readFrame allocates a new buffer.
+// It returns [io.EOF] when r ends before the frame.
+func readFrame(r io.Reader, pix []byte, w, h int, free chan<- []byte) (*rgb24, error) {
+	size := w * h * 3
+	if len(pix) < size {
+		pix = make([]byte, size)
+	} else {
+		pix = pix[:size]
+	}
+	switch _, err := io.ReadFull(r, pix); {
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		return nil, io.EOF
 	case err != nil:
 		return nil, err
 	}
-	return img, nil
+	return &rgb24{
+		pix:  pix,
+		rect: image.Rect(0, 0, w, h),
+		free: free,
+	}, nil
+}
+
+// rgb24 holds packed 24-bit RGB pixels with no alpha channel. It satisfies
+// [image.Image], [image.RGBA64Image], rasterm.RGBImage and [io.Closer].
+type rgb24 struct {
+	pix  []byte
+	rect image.Rectangle
+	free chan<- []byte
+}
+
+// ColorModel returns the RGB color model.
+func (m *rgb24) ColorModel() color.Model { return color.RGBAModel }
+
+// Bounds returns the frame rectangle.
+func (m *rgb24) Bounds() image.Rectangle { return m.rect }
+
+// Opaque returns true because 24-bit RGB pixels have no alpha channel.
+func (m *rgb24) Opaque() bool { return true }
+
+// RGB returns the packed 24-bit RGB pixel slice for the Kitty encoder.
+func (m *rgb24) RGB() []byte { return m.pix }
+
+// At returns the color at (x, y).
+func (m *rgb24) At(x, y int) color.Color {
+	if !image.Pt(x, y).In(m.rect) {
+		return color.RGBA{}
+	}
+	i := ((y-m.rect.Min.Y)*m.rect.Dx() + (x - m.rect.Min.X)) * 3
+	return color.RGBA{R: m.pix[i], G: m.pix[i+1], B: m.pix[i+2], A: 0xff}
+}
+
+// RGBA64At returns the 16-bit RGBA color at (x, y).
+func (m *rgb24) RGBA64At(x, y int) color.RGBA64 {
+	if !image.Pt(x, y).In(m.rect) {
+		return color.RGBA64{}
+	}
+	i := ((y-m.rect.Min.Y)*m.rect.Dx() + (x - m.rect.Min.X)) * 3
+	r, g, b := uint16(m.pix[i]), uint16(m.pix[i+1]), uint16(m.pix[i+2])
+	return color.RGBA64{
+		R: r | r<<8,
+		G: g | g<<8,
+		B: b | b<<8,
+		A: 0xffff,
+	}
+}
+
+// Close releases the frame and returns its pixel buffer to the producer free
+// list when one is set.
+func (m *rgb24) Close() error {
+	pix := m.pix
+	m.pix = nil
+	m.rect = image.Rectangle{}
+	if m.free == nil || pix == nil {
+		return nil
+	}
+	select {
+	case m.free <- pix:
+	default:
+	}
+	return nil
 }
 
 // video is what ffprobe reports about a video.
@@ -151,6 +251,8 @@ type video struct {
 	// Rotation is the rotation in degrees, which ffmpeg undoes when it
 	// decodes the video.
 	Rotation int
+	// Opaque is true when the stream is known to have no alpha channel.
+	Opaque bool
 }
 
 // probe reads the length, the size, the frame rate and the rotation of the
@@ -168,7 +270,7 @@ func probe(ctx context.Context, src string) (video, error) {
 	buf, err := ffprobe.CombinedOutput(
 		ctx,
 		"-loglevel", "quiet",
-		"-select_streams", "v:0",
+		"-select_streams", videoStream,
 		"-show_format",
 		"-show_streams",
 		src,
@@ -182,6 +284,9 @@ func probe(ctx context.Context, src string) (video, error) {
 		Height:   number(heightRE, buf),
 		Rate:     frameRate(buf),
 		Rotation: rotation(buf),
+		// Some codecs store alpha separately from the reported pixel format.
+		// Use RGB24 only for H.264 with a known opaque pixel format.
+		Opaque: h264RE.Match(buf) && opaqueFormatRE.Match(buf),
 	}
 	ivctx.Logf(ctx, "ffprobe: %dx%d, %v, %g fps, rotation %d", v.Width, v.Height, v.Duration, v.Rate, v.Rotation)
 	return v, nil
@@ -250,7 +355,9 @@ var (
 	heightRE = regexp.MustCompile(`(?m)^height=(\d+)\r?$`)
 	// the rates are fractions, and the rotation is a number of degrees that
 	// can be negative or have a fraction
-	avgRateRE  = regexp.MustCompile(`(?m)^avg_frame_rate=(\d+)/(\d+)\r?$`)
-	rateRE     = regexp.MustCompile(`(?m)^r_frame_rate=(\d+)/(\d+)\r?$`)
-	rotationRE = regexp.MustCompile(`(?m)^rotation=(-?[\d.]+)\r?$`)
+	avgRateRE      = regexp.MustCompile(`(?m)^avg_frame_rate=(\d+)/(\d+)\r?$`)
+	rateRE         = regexp.MustCompile(`(?m)^r_frame_rate=(\d+)/(\d+)\r?$`)
+	rotationRE     = regexp.MustCompile(`(?m)^rotation=(-?[\d.]+)\r?$`)
+	h264RE         = regexp.MustCompile(`(?m)^codec_name=h264\r?$`)
+	opaqueFormatRE = regexp.MustCompile(`(?m)^pix_fmt=yuvj?(420|422|444)p\r?$`)
 )

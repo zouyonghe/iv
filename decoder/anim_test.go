@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,6 +68,30 @@ func TestProduceStops(t *testing.T) {
 	}
 }
 
+func TestProduceReturnsBeforeProducerExits(t *testing.T) {
+	cleanup := make(chan struct{})
+	defer close(cleanup)
+	frames := Produce(func(ctx context.Context, s *Sink) error {
+		s.Send(ctx, image.NewRGBA(image.Rect(0, 0, 1, 1)), 0)
+		<-ctx.Done()
+		<-cleanup
+		return nil
+	})
+	ctx := animCtx(t, ivctx.ModeNone)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for range frames(ctx) {
+			break
+		}
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("playback waited for the producer after an early stop")
+	}
+}
+
 // TestProduceError checks that a producer's error reaches the playback after
 // the frames it managed to send.
 func TestProduceError(t *testing.T) {
@@ -106,6 +131,92 @@ func TestSinkScales(t *testing.T) {
 			t.Errorf("expected the frame scaled to 100x50, got %s", b)
 		}
 	}
+}
+
+func TestProduceClosesOwnedFrames(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		early bool
+	}{{"complete", false}, {"early stop", true}} {
+		t.Run(test.name, func(t *testing.T) {
+			const total = 4
+			closed := make(chan int, 2*total)
+			queued := make(chan struct{})
+			frames := Produce(func(ctx context.Context, s *Sink) error {
+				defer close(queued)
+				for i := range total {
+					img := &closerImage{
+						Image:   image.NewRGBA(image.Rect(0, 0, 400, 200)),
+						onClose: func() { closed <- i },
+					}
+					if !s.SendOwned(ctx, img, 0) {
+						return errors.New("send refused")
+					}
+				}
+				return nil
+			})
+			ctx := animCtx(t, ivctx.ModeBestFit)
+			ivctx.Get(ctx).Width, ivctx.Get(ctx).Height = 100, 100
+			for frame, err := range frames(ctx) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if size := frame.Image.Bounds().Size(); size != image.Pt(100, 50) {
+					t.Errorf("expected a 100x50 frame, got %v", size)
+				}
+				if test.early {
+					<-queued
+					if len(closed) != 0 {
+						t.Error("closed an owned frame before playback used or discarded it")
+					}
+					break
+				}
+			}
+			var seen [total]bool
+			timeout := time.After(10 * time.Second)
+			for range total {
+				select {
+				case i := <-closed:
+					if seen[i] {
+						t.Errorf("closed frame %d twice", i)
+					}
+					seen[i] = true
+				case <-timeout:
+					t.Fatal("an owned frame did not close")
+				}
+			}
+		})
+	}
+}
+
+func TestProduceBorrowsFrames(t *testing.T) {
+	var closed atomic.Int64
+	img := &closerImage{
+		Image:   image.NewRGBA(image.Rect(0, 0, 1, 1)),
+		onClose: func() { closed.Add(1) },
+	}
+	frames := Produce(func(ctx context.Context, s *Sink) error {
+		s.Send(ctx, img, 0)
+		return nil
+	})
+	for range 2 {
+		for range frames(animCtx(t, ivctx.ModeNone)) {
+		}
+	}
+	if got := closed.Load(); got != 0 {
+		t.Errorf("closed the borrowed frame %d times", got)
+	}
+}
+
+type closerImage struct {
+	image.Image
+
+	onClose func()
+}
+
+func (c *closerImage) Close() error {
+	c.onClose()
+	return nil
 }
 
 // animCtx returns a context configured the way the pipeline configures one for
