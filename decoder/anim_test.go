@@ -108,6 +108,50 @@ func TestSinkScales(t *testing.T) {
 	}
 }
 
+// TestProduceClosesFrames checks that Produce closes every yielded frame image
+// after the caller finishes with it, both on normal completion and early stop.
+func TestProduceClosesFrames(t *testing.T) {
+	var closed int
+	frames := Produce(func(ctx context.Context, s *Sink) error {
+		for range 4 {
+			img := &closerImage{
+				Image:   image.NewRGBA(image.Rect(0, 0, 1, 1)),
+				onClose: func() { closed++ },
+			}
+			if !s.Send(ctx, img, 0) {
+				return nil
+			}
+		}
+		return nil
+	})
+	for range frames(animCtx(t, ivctx.ModeNone)) {
+	}
+	if closed != 4 {
+		t.Errorf("expected 4 closed frames, got %d", closed)
+	}
+	closed = 0
+	var seen int
+	for range frames(animCtx(t, ivctx.ModeNone)) {
+		if seen++; seen == 2 {
+			break
+		}
+	}
+	if closed != 2 {
+		t.Errorf("expected 2 closed frames on early stop, got %d", closed)
+	}
+}
+
+type closerImage struct {
+	image.Image
+
+	onClose func()
+}
+
+func (c *closerImage) Close() error {
+	c.onClose()
+	return nil
+}
+
 // animCtx returns a context configured the way the pipeline configures one for
 // playback.
 func animCtx(t *testing.T, mode ivctx.Mode) context.Context {

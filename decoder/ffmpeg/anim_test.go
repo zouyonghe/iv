@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"image"
+	"image/color"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kenshaw/rasterm"
 	"github.com/xo/iv/decoder"
 	"github.com/xo/iv/ivctx"
+	"github.com/xo/iv/ivimg"
 )
 
 // TestFrameCount checks that a video plays as many frames as fill its own
@@ -61,23 +64,77 @@ func TestFrameDelay(t *testing.T) {
 	}
 }
 
-// TestReadFrame checks that a frame is read as its raw RGBA pixels, and that
-// a stream that ends inside a frame is the end of the video.
+// TestReadFrame checks that a frame is read as raw 24-bit RGB pixels, satisfies
+// rasterm.RGBImage and ivimg.Opaque, returns its buffer to the pool on Close,
+// and reports io.EOF when the stream ends inside a frame.
 func TestReadFrame(t *testing.T) {
-	buf := make([]byte, 2*2*4*2)
+	buf := make([]byte, 2*2*3*2)
 	for i := range buf {
-		buf[i] = byte(i)
+		buf[i] = byte(i + 1)
 	}
+	free := make(chan []byte, 1)
 	r := bytes.NewReader(buf[:len(buf)-1])
-	img, err := readFrame(r, 2, 2)
+	img, err := readFrame(r, nil, 2, 2, free)
 	switch {
 	case err != nil:
 		t.Fatalf("expected no error, got: %v", err)
-	case !bytes.Equal(img.Pix, buf[:16]) || img.Rect.Dx() != 2 || img.Rect.Dy() != 2:
-		t.Errorf("expected the first 16 bytes as a 2x2 image, got %v %v", img.Rect, img.Pix)
+	case !bytes.Equal(img.RGB(), buf[:12]) || img.Bounds().Dx() != 2 || img.Bounds().Dy() != 2:
+		t.Errorf("expected the first 12 bytes as a 2x2 image, got %v %v", img.Bounds(), img.RGB())
+	case !ivimg.Opaque(img):
+		t.Error("expected rgb24 frame to report opaque")
 	}
-	if _, err := readFrame(r, 2, 2); !errors.Is(err, io.EOF) {
+	if _, ok := ivimg.Raw(rasterm.Kitty, img).(rasterm.RGBImage); !ok {
+		t.Errorf("expected rgb24 frame to pass through ivimg.Raw as rasterm.RGBImage, got %T", ivimg.Raw(rasterm.Kitty, img))
+	}
+	if got := img.At(1, 0); got != (color.RGBA{R: 4, G: 5, B: 6, A: 0xff}) {
+		t.Errorf("expected pixel (1,0) = {4 5 6 255}, got %v", got)
+	}
+	if got := img.RGBA64At(1, 0); got != (color.RGBA64{R: 0x0404, G: 0x0505, B: 0x0606, A: 0xffff}) {
+		t.Errorf("expected pixel64 (1,0) = {0x0404 0x0505 0x0606 0xffff}, got %v", got)
+	}
+	if got := img.At(-1, 0); got != (color.RGBA{}) {
+		t.Errorf("expected zero color out of bounds, got %v", got)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatalf("expected no close error, got: %v", err)
+	}
+	// Closing twice must not put the same buffer back twice.
+	if err := img.Close(); err != nil {
+		t.Fatalf("expected no second close error, got: %v", err)
+	}
+	select {
+	case recycled := <-free:
+		if len(recycled) != 12 {
+			t.Errorf("expected 12-byte recycled buffer, got %d", len(recycled))
+		}
+	default:
+		t.Error("expected Close to return the buffer to the free channel")
+	}
+	if _, err := readFrame(r, nil, 2, 2, free); !errors.Is(err, io.EOF) {
 		t.Errorf("expected %v, got: %v", io.EOF, err)
+	}
+}
+
+// BenchmarkReadFrame measures steady-state 1080p frame reads with buffer reuse.
+func BenchmarkReadFrame(b *testing.B) {
+	const w, h = 1920, 1080
+	raw := make([]byte, w*h*3)
+	free := make(chan []byte, 2)
+	free <- make([]byte, len(raw))
+	r := bytes.NewReader(raw)
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		r.Reset(raw)
+		pix := <-free
+		img, err := readFrame(r, pix, w, h, free)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := img.Close(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

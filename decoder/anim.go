@@ -96,6 +96,9 @@ func (s *Sink) Send(ctx context.Context, img image.Image, delay time.Duration) b
 // when the pass ends, so that a producer blocked on [Sink.Send] -- and the
 // external commands it is running -- stop along with the playback rather than
 // running on to the end of an animation that is no longer being watched.
+//
+// Produce calls [ivimg.Close] on each frame image after the caller finishes
+// with it, so a producer can reuse pixel buffers across frames.
 func Produce(f func(context.Context, *Sink) error) func(context.Context) iter.Seq2[Frame, error] {
 	return func(ctx context.Context) iter.Seq2[Frame, error] {
 		return func(yield func(Frame, error) bool) {
@@ -110,7 +113,9 @@ func Produce(f func(context.Context, *Sink) error) func(context.Context) iter.Se
 				errch <- f(ctx, s)
 			}()
 			for frame := range s.ch {
-				if !yield(frame, nil) {
+				keep := yield(frame, nil)
+				_ = ivimg.Close(frame.Image)
+				if !keep {
 					return
 				}
 			}
