@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,15 +109,18 @@ func TestSinkScales(t *testing.T) {
 	}
 }
 
-// TestProduceClosesFrames checks that Produce closes every yielded frame image
-// after the caller finishes with it, both on normal completion and early stop.
+// TestProduceClosesFrames checks that Produce closes every frame image that
+// was handed to Sink.Send: on normal completion, on early stop (including
+// frames still buffered in the lookahead channel), and when ivimg.Prepare
+// replaces the original image with a scaled copy.
 func TestProduceClosesFrames(t *testing.T) {
-	var closed int
+	var created, closed atomic.Int64
 	frames := Produce(func(ctx context.Context, s *Sink) error {
 		for range 4 {
+			created.Add(1)
 			img := &closerImage{
 				Image:   image.NewRGBA(image.Rect(0, 0, 1, 1)),
-				onClose: func() { closed++ },
+				onClose: func() { closed.Add(1) },
 			}
 			if !s.Send(ctx, img, 0) {
 				return nil
@@ -126,18 +130,43 @@ func TestProduceClosesFrames(t *testing.T) {
 	})
 	for range frames(animCtx(t, ivctx.ModeNone)) {
 	}
-	if closed != 4 {
-		t.Errorf("expected 4 closed frames, got %d", closed)
+	if got := closed.Load(); got != 4 {
+		t.Errorf("expected 4 closed frames, got %d", got)
 	}
-	closed = 0
+
+	// Early stop must close both yielded frames and buffered lookahead frames.
+	created.Store(0)
+	closed.Store(0)
 	var seen int
 	for range frames(animCtx(t, ivctx.ModeNone)) {
 		if seen++; seen == 2 {
 			break
 		}
 	}
-	if closed != 2 {
-		t.Errorf("expected 2 closed frames on early stop, got %d", closed)
+	if got, want := closed.Load(), created.Load(); got != want || want < 2 {
+		t.Errorf("expected all %d created frames closed on early stop, got %d", want, got)
+	}
+
+	// When ivimg.Prepare scales a frame and returns a new image, Sink.Send
+	// must close the original image right away.
+	closed.Store(0)
+	scaled := Produce(func(ctx context.Context, s *Sink) error {
+		img := &closerImage{
+			Image:   image.NewRGBA(image.Rect(0, 0, 400, 200)),
+			onClose: func() { closed.Add(1) },
+		}
+		s.Send(ctx, img, 0)
+		return nil
+	})
+	ctx := animCtx(t, ivctx.ModeBestFit)
+	ivctx.Get(ctx).Width, ivctx.Get(ctx).Height = 100, 100
+	for frame := range scaled(ctx) {
+		if b := frame.Image.Bounds(); b.Dx() != 100 || b.Dy() != 50 {
+			t.Errorf("expected frame scaled to 100x50, got %s", b)
+		}
+		if closed.Load() != 1 {
+			t.Errorf("expected original frame closed once replaced by Prepare, got %d", closed.Load())
+		}
 	}
 }
 

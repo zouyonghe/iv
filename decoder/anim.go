@@ -4,6 +4,7 @@ import (
 	"context"
 	"image"
 	"iter"
+	"reflect"
 	"time"
 
 	"github.com/xo/iv/ivctx"
@@ -72,9 +73,21 @@ type Sink struct {
 // time, or [ivimg.Prepare] returned an error for the frame. The playback
 // reports that error.
 func (s *Sink) Send(ctx context.Context, img image.Image, delay time.Duration) bool {
+	if ctx.Err() != nil {
+		_ = ivimg.Close(img)
+		return false
+	}
 	prepared, err := ivimg.Prepare(ctx, ivctx.Mime(ctx), img)
 	if err != nil {
+		_ = ivimg.Close(img)
 		s.err = err
+		return false
+	}
+	if !sameImage(img, prepared) {
+		_ = ivimg.Close(img)
+	}
+	if ctx.Err() != nil {
+		_ = ivimg.Close(prepared)
 		return false
 	}
 	frame := Frame{
@@ -85,8 +98,22 @@ func (s *Sink) Send(ctx context.Context, img image.Image, delay time.Duration) b
 	case s.ch <- frame:
 		return true
 	case <-ctx.Done():
+		_ = ivimg.Close(prepared)
 		return false
 	}
+}
+
+// sameImage reports whether a and b are the same image value without comparing
+// non-comparable types such as rasterm.PNG directly.
+func sameImage(a, b image.Image) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
 }
 
 // Produce returns a frame func for [Anim.Frames] that runs f in a goroutine of
@@ -116,6 +143,10 @@ func Produce(f func(context.Context, *Sink) error) func(context.Context) iter.Se
 				keep := yield(frame, nil)
 				_ = ivimg.Close(frame.Image)
 				if !keep {
+					cancel()
+					for rest := range s.ch {
+						_ = ivimg.Close(rest.Image)
+					}
 					return
 				}
 			}

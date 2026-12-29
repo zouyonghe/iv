@@ -98,9 +98,16 @@ func TestReadFrame(t *testing.T) {
 	if err := img.Close(); err != nil {
 		t.Fatalf("expected no close error, got: %v", err)
 	}
-	// Closing twice must not put the same buffer back twice.
+	// Closing twice must not put the same buffer back twice, and reading a
+	// closed frame must return zero colors rather than panic.
 	if err := img.Close(); err != nil {
 		t.Fatalf("expected no second close error, got: %v", err)
+	}
+	if got := img.At(1, 0); got != (color.RGBA{}) {
+		t.Errorf("expected zero color after Close, got %v", got)
+	}
+	if got := img.RGBA64At(1, 0); got != (color.RGBA64{}) {
+		t.Errorf("expected zero color64 after Close, got %v", got)
 	}
 	select {
 	case recycled := <-free:

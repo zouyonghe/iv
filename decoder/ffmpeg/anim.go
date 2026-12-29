@@ -25,8 +25,9 @@ import (
 const maxFPS = 30
 
 // framePoolSize is how many recycled frame buffers [read] holds. It is larger
-// than the playback lookahead so every released frame returns to the pool
-// without blocking.
+// than the playback lookahead in package decoder (8 frames) plus in-flight and
+// displayed frames, so every released frame returns to the pool without
+// blocking.
 const framePoolSize = 12
 
 // animate plays the video at its own speed, for its whole length (D43).
@@ -210,13 +211,15 @@ func (m *rgb24) RGBA64At(x, y int) color.RGBA64 {
 	}
 }
 
-// Close returns the pixel buffer to the producer free list when one is set.
+// Close releases the frame and returns its pixel buffer to the producer free
+// list when one is set.
 func (m *rgb24) Close() error {
-	if m.free == nil || m.pix == nil {
-		return nil
-	}
 	pix := m.pix
 	m.pix = nil
+	m.rect = image.Rectangle{}
+	if m.free == nil || pix == nil {
+		return nil
+	}
 	select {
 	case m.free <- pix:
 	default:
