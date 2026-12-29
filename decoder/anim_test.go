@@ -68,6 +68,30 @@ func TestProduceStops(t *testing.T) {
 	}
 }
 
+func TestProduceReturnsBeforeProducerExits(t *testing.T) {
+	cleanup := make(chan struct{})
+	defer close(cleanup)
+	frames := Produce(func(ctx context.Context, s *Sink) error {
+		s.Send(ctx, image.NewRGBA(image.Rect(0, 0, 1, 1)), 0)
+		<-ctx.Done()
+		<-cleanup
+		return nil
+	})
+	ctx := animCtx(t, ivctx.ModeNone)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for range frames(ctx) {
+			break
+		}
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("playback waited for the producer after an early stop")
+	}
+}
+
 // TestProduceError checks that a producer's error reaches the playback after
 // the frames it managed to send.
 func TestProduceError(t *testing.T) {
@@ -109,64 +133,78 @@ func TestSinkScales(t *testing.T) {
 	}
 }
 
-// TestProduceClosesFrames checks that Produce closes every frame image that
-// was handed to Sink.Send: on normal completion, on early stop (including
-// frames still buffered in the lookahead channel), and when ivimg.Prepare
-// replaces the original image with a scaled copy.
-func TestProduceClosesFrames(t *testing.T) {
-	var created, closed atomic.Int64
-	frames := Produce(func(ctx context.Context, s *Sink) error {
-		for range 4 {
-			created.Add(1)
-			img := &closerImage{
-				Image:   image.NewRGBA(image.Rect(0, 0, 1, 1)),
-				onClose: func() { closed.Add(1) },
-			}
-			if !s.Send(ctx, img, 0) {
+func TestProduceClosesOwnedFrames(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		early bool
+	}{{"complete", false}, {"early stop", true}} {
+		t.Run(test.name, func(t *testing.T) {
+			const total = 4
+			closed := make(chan int, 2*total)
+			queued := make(chan struct{})
+			frames := Produce(func(ctx context.Context, s *Sink) error {
+				defer close(queued)
+				for i := range total {
+					img := &closerImage{
+						Image:   image.NewRGBA(image.Rect(0, 0, 400, 200)),
+						onClose: func() { closed <- i },
+					}
+					if !s.SendOwned(ctx, img, 0) {
+						return errors.New("send refused")
+					}
+				}
 				return nil
+			})
+			ctx := animCtx(t, ivctx.ModeBestFit)
+			ivctx.Get(ctx).Width, ivctx.Get(ctx).Height = 100, 100
+			for frame, err := range frames(ctx) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if size := frame.Image.Bounds().Size(); size != image.Pt(100, 50) {
+					t.Errorf("expected a 100x50 frame, got %v", size)
+				}
+				if test.early {
+					<-queued
+					if len(closed) != 0 {
+						t.Error("closed an owned frame before playback used or discarded it")
+					}
+					break
+				}
 			}
-		}
-		return nil
-	})
-	for range frames(animCtx(t, ivctx.ModeNone)) {
+			var seen [total]bool
+			timeout := time.After(10 * time.Second)
+			for range total {
+				select {
+				case i := <-closed:
+					if seen[i] {
+						t.Errorf("closed frame %d twice", i)
+					}
+					seen[i] = true
+				case <-timeout:
+					t.Fatal("an owned frame did not close")
+				}
+			}
+		})
 	}
-	if got := closed.Load(); got != 4 {
-		t.Errorf("expected 4 closed frames, got %d", got)
-	}
+}
 
-	// Early stop must close both yielded frames and buffered lookahead frames.
-	created.Store(0)
-	closed.Store(0)
-	var seen int
-	for range frames(animCtx(t, ivctx.ModeNone)) {
-		if seen++; seen == 2 {
-			break
-		}
+func TestProduceBorrowsFrames(t *testing.T) {
+	var closed atomic.Int64
+	img := &closerImage{
+		Image:   image.NewRGBA(image.Rect(0, 0, 1, 1)),
+		onClose: func() { closed.Add(1) },
 	}
-	if got, want := closed.Load(), created.Load(); got != want || want < 2 {
-		t.Errorf("expected all %d created frames closed on early stop, got %d", want, got)
-	}
-
-	// When ivimg.Prepare scales a frame and returns a new image, Sink.Send
-	// must close the original image right away.
-	closed.Store(0)
-	scaled := Produce(func(ctx context.Context, s *Sink) error {
-		img := &closerImage{
-			Image:   image.NewRGBA(image.Rect(0, 0, 400, 200)),
-			onClose: func() { closed.Add(1) },
-		}
+	frames := Produce(func(ctx context.Context, s *Sink) error {
 		s.Send(ctx, img, 0)
 		return nil
 	})
-	ctx := animCtx(t, ivctx.ModeBestFit)
-	ivctx.Get(ctx).Width, ivctx.Get(ctx).Height = 100, 100
-	for frame := range scaled(ctx) {
-		if b := frame.Image.Bounds(); b.Dx() != 100 || b.Dy() != 50 {
-			t.Errorf("expected frame scaled to 100x50, got %s", b)
+	for range 2 {
+		for range frames(animCtx(t, ivctx.ModeNone)) {
 		}
-		if closed.Load() != 1 {
-			t.Errorf("expected original frame closed once replaced by Prepare, got %d", closed.Load())
-		}
+	}
+	if got := closed.Load(); got != 0 {
+		t.Errorf("closed the borrowed frame %d times", got)
 	}
 }
 

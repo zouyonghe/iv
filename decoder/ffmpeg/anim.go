@@ -30,13 +30,17 @@ const maxFPS = 30
 // blocking.
 const framePoolSize = 12
 
+// videoStream selects the first video stream and skips attached pictures.
+// ffprobe and ffmpeg must use the same stream.
+const videoStream = "V:0"
+
 // animate plays the video at its own speed, for its whole length (D43).
 //
 // ffmpeg decodes the video once, from the start, at the frame rate of the
 // video up to [maxFPS], or at --fps, and scales each frame to the size that
-// it is shown at. It writes the frames as raw 24-bit RGB pixels, which need no
-// encode in ffmpeg and no decode in iv. The frames are made while the frames
-// before them are on screen, so the first frame shows after one decode.
+// it is shown at. It writes raw RGB pixels and keeps alpha if the video can
+// carry it. The first frame shows after one decode, and later frames decode
+// while the earlier frames are on screen.
 func animate(ctx context.Context, r io.Reader) (any, error) {
 	src, cleanup, err := cmd.Source(ctx, r, ivctx.FileExt(ivctx.PathName(ctx)))
 	if err != nil {
@@ -66,7 +70,7 @@ func animate(ctx context.Context, r io.Reader) (any, error) {
 	ivctx.Logf(ctx, "playing %d frames of %dx%d at %v a frame, for %v", n, w, h, delay, v.Duration)
 	return &decoder.Anim{
 		Frames: decoder.Produce(func(ctx context.Context, s *decoder.Sink) error {
-			return read(ctx, s, src, w, h, n, delay)
+			return read(ctx, s, src, w, h, n, delay, v.Opaque)
 		}),
 		Count:    n,
 		Duration: v.Duration,
@@ -100,33 +104,43 @@ func frameCount(dur, delay time.Duration) int {
 // read decodes the video with ffmpeg, and sends each frame to the playback.
 //
 // The pipe paces the decode. ffmpeg fills it while the frames before are on
-// screen, and waits on it when it is far enough ahead. A frame is w x h raw
-// 24-bit RGB pixels, with nothing between the frames.
-func read(ctx context.Context, s *decoder.Sink, src string, w, h, n int, delay time.Duration) error {
+// screen, and waits on it when it is far enough ahead.
+func read(ctx context.Context, s *decoder.Sink, src string, w, h, n int, delay time.Duration, opaque bool) error {
 	filter := fmt.Sprintf("fps=%f,scale=%d:%d", float64(time.Second)/float64(delay), w, h)
-	frameSize := w * h * 3
+	format, send := "rgba", s.Send
+	var free chan []byte
+	if opaque {
+		format, send = "rgb24", s.SendOwned
+		free = make(chan []byte, framePoolSize)
+	}
 	return ffmpeg.Stream(
 		ctx,
 		func(r io.Reader) error {
 			br := bufio.NewReaderSize(r, 1<<20)
-			free := make(chan []byte, framePoolSize)
 			for range n {
-				var pix []byte
-				select {
-				case pix = <-free:
-				default:
-					pix = make([]byte, frameSize)
+				var img image.Image
+				var err error
+				if opaque {
+					var pix []byte
+					select {
+					case pix = <-free:
+					default:
+					}
+					img, err = readFrame(br, pix, w, h, free)
+				} else {
+					frame := image.NewNRGBA(image.Rect(0, 0, w, h))
+					_, err = io.ReadFull(br, frame.Pix)
+					img = frame
 				}
-				img, err := readFrame(br, pix, w, h, free)
 				switch {
-				case errors.Is(err, io.EOF):
+				case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 					// the length that ffprobe reports can be longer than
 					// the frames that the video has
 					return nil
 				case err != nil:
 					return err
 				}
-				if !s.Send(ctx, img, delay) {
+				if !send(ctx, img, delay) {
 					return nil
 				}
 			}
@@ -135,10 +149,11 @@ func read(ctx context.Context, s *decoder.Sink, src string, w, h, n int, delay t
 		"-hide_banner",
 		"-loglevel", "error",
 		"-i", src,
+		"-map", "0:"+videoStream,
 		"-an", "-sn",
 		"-vf", filter,
 		"-frames:v", strconv.Itoa(n),
-		"-pix_fmt", "rgb24",
+		"-pix_fmt", format,
 		"-f", "rawvideo",
 		"-",
 	)
@@ -236,6 +251,8 @@ type video struct {
 	// Rotation is the rotation in degrees, which ffmpeg undoes when it
 	// decodes the video.
 	Rotation int
+	// Opaque is true when the stream is known to have no alpha channel.
+	Opaque bool
 }
 
 // probe reads the length, the size, the frame rate and the rotation of the
@@ -253,7 +270,7 @@ func probe(ctx context.Context, src string) (video, error) {
 	buf, err := ffprobe.CombinedOutput(
 		ctx,
 		"-loglevel", "quiet",
-		"-select_streams", "v:0",
+		"-select_streams", videoStream,
 		"-show_format",
 		"-show_streams",
 		src,
@@ -267,6 +284,9 @@ func probe(ctx context.Context, src string) (video, error) {
 		Height:   number(heightRE, buf),
 		Rate:     frameRate(buf),
 		Rotation: rotation(buf),
+		// Some codecs store alpha separately from the reported pixel format.
+		// Use RGB24 only for H.264 with a known opaque pixel format.
+		Opaque: h264RE.Match(buf) && opaqueFormatRE.Match(buf),
 	}
 	ivctx.Logf(ctx, "ffprobe: %dx%d, %v, %g fps, rotation %d", v.Width, v.Height, v.Duration, v.Rate, v.Rotation)
 	return v, nil
@@ -335,7 +355,9 @@ var (
 	heightRE = regexp.MustCompile(`(?m)^height=(\d+)\r?$`)
 	// the rates are fractions, and the rotation is a number of degrees that
 	// can be negative or have a fraction
-	avgRateRE  = regexp.MustCompile(`(?m)^avg_frame_rate=(\d+)/(\d+)\r?$`)
-	rateRE     = regexp.MustCompile(`(?m)^r_frame_rate=(\d+)/(\d+)\r?$`)
-	rotationRE = regexp.MustCompile(`(?m)^rotation=(-?[\d.]+)\r?$`)
+	avgRateRE      = regexp.MustCompile(`(?m)^avg_frame_rate=(\d+)/(\d+)\r?$`)
+	rateRE         = regexp.MustCompile(`(?m)^r_frame_rate=(\d+)/(\d+)\r?$`)
+	rotationRE     = regexp.MustCompile(`(?m)^rotation=(-?[\d.]+)\r?$`)
+	h264RE         = regexp.MustCompile(`(?m)^codec_name=h264\r?$`)
+	opaqueFormatRE = regexp.MustCompile(`(?m)^pix_fmt=yuvj?(420|422|444)p\r?$`)
 )

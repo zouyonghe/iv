@@ -4,7 +4,6 @@ import (
 	"context"
 	"image"
 	"iter"
-	"reflect"
 	"time"
 
 	"github.com/xo/iv/ivctx"
@@ -35,6 +34,7 @@ type Anim struct {
 	// holding every one of them in memory: an animation is as many as
 	// [ivctx.AnimateMax] leaves room for, each the size of the terminal,
 	// which is more than there is any need to keep.
+	// Use each image only until the next iteration or until the loop ends.
 	Frames func(context.Context) iter.Seq2[Frame, error]
 	// Count is how many frames a pass yields, 0 when that is not known ahead
 	// of time.
@@ -55,14 +55,19 @@ type Anim struct {
 
 // Sink is what an animation's producer sends its frames to.
 type Sink struct {
-	ch  chan Frame
+	ch  chan queuedFrame
 	err error
+}
+
+type queuedFrame struct {
+	frame Frame
+	owned image.Image
 }
 
 // Send hands a frame to the playback, blocking while the playback is still
 // working through the frames already sent. ctx is the context that
 // [Produce] handed the producer, which is cancelled once the playback has
-// ended.
+// ended. The producer keeps ownership of img.
 //
 // The frame is scaled and composited here with [ivimg.Prepare], in the
 // producer's goroutine, so that the work of preparing one frame overlaps the
@@ -73,47 +78,38 @@ type Sink struct {
 // time, or [ivimg.Prepare] returned an error for the frame. The playback
 // reports that error.
 func (s *Sink) Send(ctx context.Context, img image.Image, delay time.Duration) bool {
+	return s.send(ctx, img, delay, nil)
+}
+
+// SendOwned works like [Sink.Send] and takes ownership of img even if it
+// returns false. The sink closes img with [ivimg.Close] when playback no longer
+// needs it.
+func (s *Sink) SendOwned(ctx context.Context, img image.Image, delay time.Duration) bool {
+	if s.send(ctx, img, delay, img) {
+		return true
+	}
+	_ = ivimg.Close(img)
+	return false
+}
+
+func (s *Sink) send(ctx context.Context, img image.Image, delay time.Duration, owned image.Image) bool {
 	if ctx.Err() != nil {
-		_ = ivimg.Close(img)
 		return false
 	}
 	prepared, err := ivimg.Prepare(ctx, ivctx.Mime(ctx), img)
 	if err != nil {
-		_ = ivimg.Close(img)
 		s.err = err
 		return false
 	}
-	if !sameImage(img, prepared) {
-		_ = ivimg.Close(img)
-	}
 	if ctx.Err() != nil {
-		_ = ivimg.Close(prepared)
 		return false
-	}
-	frame := Frame{
-		Image: prepared,
-		Delay: delay,
 	}
 	select {
-	case s.ch <- frame:
+	case s.ch <- queuedFrame{frame: Frame{Image: prepared, Delay: delay}, owned: owned}:
 		return true
 	case <-ctx.Done():
-		_ = ivimg.Close(prepared)
 		return false
 	}
-}
-
-// sameImage reports whether a and b are the same image value without comparing
-// non-comparable types such as rasterm.PNG directly.
-func sameImage(a, b image.Image) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
-	if ta != tb || !ta.Comparable() {
-		return false
-	}
-	return a == b
 }
 
 // Produce returns a frame func for [Anim.Frames] that runs f in a goroutine of
@@ -124,32 +120,44 @@ func sameImage(a, b image.Image) bool {
 // external commands it is running -- stop along with the playback rather than
 // running on to the end of an animation that is no longer being watched.
 //
-// Produce calls [ivimg.Close] on each frame image after the caller finishes
-// with it, so a producer can reuse pixel buffers across frames.
+// Produce releases frames sent with [Sink.SendOwned] after playback uses or
+// discards them, so a producer can reuse pixel buffers.
 func Produce(f func(context.Context, *Sink) error) func(context.Context) iter.Seq2[Frame, error] {
 	return func(ctx context.Context) iter.Seq2[Frame, error] {
 		return func(yield func(Frame, error) bool) {
 			ctx, cancel := context.WithCancel(ctx)
-			defer cancel()
 			s := &Sink{
-				ch: make(chan Frame, lookahead),
+				ch: make(chan queuedFrame, lookahead),
 			}
+			var owned image.Image
+			var finished bool
+			defer func() {
+				cancel()
+				_ = ivimg.Close(owned)
+				if !finished {
+					// release queued frames without waiting for the producer to exit
+					go func() {
+						for frame := range s.ch {
+							_ = ivimg.Close(frame.owned)
+						}
+					}()
+				}
+			}()
 			errch := make(chan error, 1)
 			go func() {
 				defer close(s.ch)
 				errch <- f(ctx, s)
 			}()
 			for frame := range s.ch {
-				keep := yield(frame, nil)
-				_ = ivimg.Close(frame.Image)
+				owned = frame.owned
+				keep := yield(frame.frame, nil)
+				owned = nil
+				_ = ivimg.Close(frame.owned)
 				if !keep {
-					cancel()
-					for rest := range s.ch {
-						_ = ivimg.Close(rest.Image)
-					}
 					return
 				}
 			}
+			finished = true
 			// a producer that stopped because the playback did has nothing to
 			// report but that. The error of the sink is read after the
 			// producer has returned, so it is not read while it is written.
